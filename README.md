@@ -2,25 +2,46 @@
 
 Stops a Sonarr grab when the torrent turns out to be a single `.exe`.
 
-The program runs on the Sonarr machine, as the same user Sonarr runs as. It watches the Deluge label Sonarr uses. Once Deluge knows the file list, a torrent that is exactly one `.exe` file is paused, removed with its data, and blocklisted in Sonarr. Sonarr is told not to search for a replacement. An ntfy message is sent on the same server and topic Sonarr already uses, titled `Sonarr - Download Removed`.
+The program runs on the Sonarr machine, as the same user Sonarr runs as. Every 5 minutes it looks at the torrents in the Deluge label Sonarr uses. Once Deluge knows the file list, a torrent that is exactly one `.exe` file is paused, removed with its data, and blocklisted in Sonarr. Sonarr is told not to search for a replacement. A real episode is left alone. A single file that does not end in `.exe` is left alone. A torrent that contains more than one file is left alone.
 
-A real episode is left alone. A single file that does not end in `.exe` is left alone. A torrent that contains more than one file is left alone. The blocklist entry is the queue item whose download id is that torrent, not the newest grab for the series.
+The blocklist entry is the queue item whose download id is that torrent, not the newest grab for the series. If the torrent is a single `.exe` but Sonarr's queue does not have it yet, the program pauses it and tries again next time. It does not delete the download until Sonarr can blocklist that exact one.
 
-Settings come from Sonarr's own data directory: the API key, the Deluge password, and the ntfy connection. Nothing secret is stored in this repository.
+## Where settings come from
+
+Nothing secret is stored in this repository. Each run reads Sonarr's data directory, `~/.config/Sonarr` for the user that starts the program. Override that with `--data-dir`.
+
+- The API key comes from `config.xml`.
+- The Deluge host, port, password, and label come from the enabled Deluge download client in `sonarr.db`. The database is opened read-only. Sonarr's API only returns a mask for the password.
+- The ntfy server, topic, and priority come from Sonarr's existing ntfy notification. The message title is `Sonarr - Download Removed`. Its link is Sonarr's blocklist page, built by adding `/activity/blocklist` to the click URL Sonarr already has. If that click URL is empty, the message has no link.
+
+Sonarr itself is called at `http://127.0.0.1:8989`, so the program has to run on the Sonarr machine.
+
+## One run
+
+`sonarr_exe_remover.py --once` does a single pass and exits.
+
+1. Take the lock at `~/.config/sonarr-exe-remover/lock`. A second copy exits while the first still holds it.
+2. Load the settings above and log in to Deluge.
+3. List torrents with Sonarr's label. Other labels are ignored.
+4. Classify each file list. An empty list waits. Exactly one name ending in `.exe` is removed (`file.mkv.exe` counts). Everything else is kept.
+5. Match a removal to the Sonarr queue by torrent hash.
+6. Pause it, remove that queue item with its files, blocklist it, and skip the replacement search. If Deluge still has the torrent, remove it there too, including its data. A leftover file is deleted only when its name ends in `.exe`.
+7. Send the ntfy message.
+
+`--dry-run` stops before any pause, delete, blocklist, or notification.
+
+## Install with crontab
+
+Put the checkout where the Sonarr user can run it. Check a pass before scheduling it:
 
 ```bash
 python3 sonarr_exe_remover.py --once --dry-run
-python3 sonarr_exe_remover.py --once
 ```
 
-Run `--once` every 5 minutes. `deploy/install_service.py` installs a systemd timer for that schedule. It writes the interpreter, the script path, and, on a system install, the account and group into the unit on that machine. Do not commit the installed unit.
+Then add one crontab entry for that same user. Replace the two paths. Do not commit the real ones.
 
-```bash
-python3 deploy/install_service.py --dry-run
-python3 deploy/install_service.py
-sudo python3 deploy/install_service.py
+```cron
+*/5 * * * * /usr/bin/python3 /path/to/sonarr_exe_remover.py --once >> /path/to/sonarr-exe-remover.log 2>&1
 ```
 
-Without root, the timer is a user unit. It is enabled only when that account lingers, so it still starts at boot. Otherwise an existing crontab entry is left as the timer. Started with no arguments, the program stays running and waits 5 minutes between passes.
-
-The program reads Sonarr's data directory from the home directory of whichever user starts it (`~/.config/Sonarr`). Override that with `--data-dir`. A second copy refuses to start while the first still holds its lock.
+Cron starts one pass every 5 minutes. Nothing stays running between passes, and the entry comes back after a reboot. Started with no arguments, the program instead stays running and waits 5 minutes between passes.

@@ -80,6 +80,19 @@ def ntfy_message(release_name: str) -> str:
     return f"{release_name}\nSingle .exe file. Deleted and blocklisted."
 
 
+def blocklist_click_url(click_url: str) -> str:
+    """Use Sonarr's public address plus its blocklist page. Empty means no link."""
+    base = click_url.strip()
+    if not base:
+        return ""
+    parts = urllib.parse.urlsplit(base)
+    suffix = "/activity/blocklist"
+    path = parts.path.rstrip("/")
+    if not path.endswith(suffix):
+        path = f"{path}{suffix}"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
 def load_settings(data_dir: Path) -> Settings:
     api_key = ET.parse(data_dir / "config.xml").findtext("ApiKey")
     if not api_key:
@@ -120,7 +133,7 @@ def load_settings(data_dir: Path) -> Settings:
         ntfy = json.loads(notification[0])
         topics = tuple(str(topic) for topic in ntfy.get("topics") or [] if topic)
         priority = int(ntfy.get("priority") or 3)
-        click = str(ntfy.get("clickUrl") or "")
+        click = blocklist_click_url(str(ntfy.get("clickUrl") or ""))
         server = str(ntfy.get("serverUrl") or "").rstrip("/")
     if not server or not topics:
         raise RuntimeError("Sonarr has no usable ntfy notification")

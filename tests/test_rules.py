@@ -84,6 +84,25 @@ class MessageTests(unittest.TestCase):
         self.assertIn("Show.exe", text)
         self.assertIn("Deleted and blocklisted", text)
 
+    def test_ntfy_click_opens_the_blocklist(self) -> None:
+        self.assertEqual(
+            app.blocklist_click_url("https://sonarr.example"),
+            "https://sonarr.example/activity/blocklist",
+        )
+        self.assertEqual(
+            app.blocklist_click_url("https://sonarr.example/"),
+            "https://sonarr.example/activity/blocklist",
+        )
+        self.assertEqual(
+            app.blocklist_click_url("https://sonarr.example/sonarr"),
+            "https://sonarr.example/sonarr/activity/blocklist",
+        )
+        self.assertEqual(
+            app.blocklist_click_url("https://sonarr.example/activity/blocklist"),
+            "https://sonarr.example/activity/blocklist",
+        )
+        self.assertEqual(app.blocklist_click_url("  "), "")
+
 
 if __name__ == "__main__":
     unittest.main()

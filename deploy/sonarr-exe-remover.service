@@ -1,7 +1,0 @@
-[Unit]
-Description=Remove single-exe torrents grabbed by Sonarr
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=@PYTHON@ @SCRIPT@ --once
