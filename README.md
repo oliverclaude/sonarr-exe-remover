@@ -13,8 +13,14 @@ python3 sonarr_exe_remover.py --once --dry-run
 python3 sonarr_exe_remover.py --once
 ```
 
-Run `--once` every 5 minutes from a timer. That schedule is enough. Started with no arguments, the program stays running and waits 5 minutes between passes.
+Run `--once` every 5 minutes. `deploy/install_service.py` installs a systemd timer for that schedule. It writes the interpreter, the script path, and, on a system install, the account and group into the unit on that machine. Do not commit the installed unit.
 
-`deploy/sonarr-exe-remover.service` is a systemd unit for that loop. On the machine, set the service account and replace `/path/to/sonarr_exe_remover.py` with the install path. Do not commit those values.
+```bash
+python3 deploy/install_service.py --dry-run
+python3 deploy/install_service.py
+sudo python3 deploy/install_service.py
+```
+
+Without root, the timer is a user unit. It is enabled only when that account lingers, so it still starts at boot. Otherwise an existing crontab entry is left as the timer. Started with no arguments, the program stays running and waits 5 minutes between passes.
 
 The program reads Sonarr's data directory from the home directory of whichever user starts it (`~/.config/Sonarr`). Override that with `--data-dir`. A second copy refuses to start while the first still holds its lock.

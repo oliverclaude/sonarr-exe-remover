@@ -1,13 +1,7 @@
 [Unit]
 Description=Remove single-exe torrents grabbed by Sonarr
 After=network-online.target
-Wants=network-online.target
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/python3 /path/to/sonarr_exe_remover.py
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
+Type=oneshot
+ExecStart=@PYTHON@ @SCRIPT@ --once
