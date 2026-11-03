@@ -506,7 +506,7 @@ def take_lock() -> object:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Remove single-exe torrents grabbed by Sonarr.")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--interval", type=float, default=5.0)
+    parser.add_argument("--interval", type=float, default=5 * 60)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)

@@ -11,8 +11,9 @@ Settings come from Sonarr's own data directory: the API key, the Deluge password
 ```bash
 python3 sonarr_exe_remover.py --once --dry-run
 python3 sonarr_exe_remover.py --once
-python3 sonarr_exe_remover.py
 ```
+
+Run `--once` every 5 minutes from a timer. That schedule is enough. Started with no arguments, the program stays running and waits 5 minutes between passes.
 
 `deploy/sonarr-exe-remover.service` is a systemd unit for that loop. On the machine, set the service account and replace `/path/to/sonarr_exe_remover.py` with the install path. Do not commit those values.
 
