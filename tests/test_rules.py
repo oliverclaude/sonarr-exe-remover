@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -30,6 +31,57 @@ class ClassifyTests(unittest.TestCase):
     def test_exe_among_other_files_is_kept(self) -> None:
         files = [{"path": "episode.mkv"}, {"path": "notes.exe"}]
         self.assertEqual(app.classify_files(files), "keep")
+
+    def test_small_exe_beside_a_large_episode_is_kept(self) -> None:
+        files = [
+            {"path": "episode.mkv", "size": 1_000_000_000},
+            {"path": "notes.exe", "size": 10_000},
+        ]
+        self.assertEqual(app.classify_files(files), "keep")
+
+    def test_exe_just_under_75_percent_is_kept(self) -> None:
+        files = [
+            {"path": "Show.exe", "size": 749},
+            {"path": "readme/readme.mkv", "size": 251},
+        ]
+        self.assertEqual(app.classify_files(files), "keep")
+
+    def test_exe_at_exactly_75_percent_is_removed(self) -> None:
+        files = [
+            {"path": "Show.exe", "size": 750},
+            {"path": "readme/readme.mkv", "size": 250},
+        ]
+        self.assertEqual(app.classify_files(files), "remove-share")
+
+    def test_exe_over_75_percent_is_removed(self) -> None:
+        files = [
+            {
+                "path": "Ghosts.2021.S06E05.1080p.WEB.h264-EDITH/Ghosts.2021.S06E05.1080p.WEB.h264-EDITH.exe",
+                "size": 1_201_588_661,
+            },
+            {"path": "Ghosts.2021.S06E05.1080p.WEB.h264-EDITH/readme/readme.mkv", "size": 220_131_046},
+        ]
+        self.assertEqual(app.classify_files(files), "remove-share")
+        chosen = app.qualifying_exe(files)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertTrue(chosen[0].endswith(".exe"))
+        self.assertEqual(app.format_share(chosen[1], chosen[2]), "84.5%")
+
+    def test_exe_sizes_are_not_added_together(self) -> None:
+        files = [
+            {"path": "episode.mkv", "size": 600},
+            {"path": "a.exe", "size": 200},
+            {"path": "b.exe", "size": 200},
+        ]
+        self.assertEqual(app.classify_files(files), "keep")
+
+    def test_zero_size_multi_file_torrent_is_kept(self) -> None:
+        files = [{"path": "Show.exe", "size": 0}, {"path": "readme.mkv", "size": 0}]
+        self.assertEqual(app.classify_files(files), "keep")
+
+    def test_single_tiny_exe_still_uses_the_single_file_rule(self) -> None:
+        self.assertEqual(app.classify_files([{"path": "Show.exe", "size": 1}]), "remove")
 
 
 class QueueMatchTests(unittest.TestCase):
@@ -82,7 +134,12 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(app.NTFY_TITLE, "Sonarr - Download Removed")
         text = app.ntfy_message("Show.exe")
         self.assertIn("Show.exe", text)
+        self.assertIn("Single .exe file.", text)
         self.assertIn("Deleted and blocklisted", text)
+        share = app.ntfy_message("Show.exe", "remove-share")
+        self.assertIn("The .exe is at least 75% of the torrent.", share)
+        self.assertIn("Deleted and blocklisted", share)
+        self.assertNotIn("Single .exe file.", share)
 
     def test_ntfy_click_opens_the_blocklist(self) -> None:
         self.assertEqual(
@@ -102,6 +159,70 @@ class MessageTests(unittest.TestCase):
             "https://sonarr.example/activity/blocklist",
         )
         self.assertEqual(app.blocklist_click_url("  "), "")
+
+
+class TorrentFolderTests(unittest.TestCase):
+    def test_uses_the_single_directory_under_the_save_path(self) -> None:
+        folder = app.torrent_folder(
+            "/export/Temporary/Deluge/Completed",
+            [
+                "Show/Show.exe",
+                "Show/readme/readme.mkv",
+            ],
+        )
+        self.assertEqual(folder, Path("/export/Temporary/Deluge/Completed/Show").resolve())
+
+    def test_files_directly_in_the_save_path_have_no_folder(self) -> None:
+        self.assertIsNone(
+            app.torrent_folder("/export/Temporary/Deluge/Completed", ["Show.exe", "readme.mkv"])
+        )
+
+    def test_two_top_level_directories_have_no_folder(self) -> None:
+        self.assertIsNone(
+            app.torrent_folder(
+                "/export/Temporary/Deluge/Completed",
+                ["Show/Show.exe", "Other/readme.mkv"],
+            )
+        )
+
+    def test_a_path_outside_the_save_path_has_no_folder(self) -> None:
+        self.assertIsNone(
+            app.torrent_folder(
+                "/export/Temporary/Deluge/Completed",
+                ["../Other/Show.exe"],
+            )
+        )
+
+    def test_delete_removes_only_the_torrent_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "Show"
+            (folder / "readme").mkdir(parents=True)
+            (folder / "Show.exe").write_bytes(b"MZ")
+            (folder / "readme" / "readme.mkv").write_bytes(b"mkv")
+            (root / "other.mkv").write_text("stay")
+            app._delete_torrent_folder(folder, str(root))
+            self.assertFalse(folder.exists())
+            self.assertTrue((root / "other.mkv").is_file())
+
+    def test_delete_refuses_the_save_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "keep.txt").write_text("x")
+            with self.assertRaises(RuntimeError):
+                app._delete_torrent_folder(root, str(root))
+            self.assertTrue((root / "keep.txt").is_file())
+
+    def test_listed_files_leave_the_rest_of_the_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Show.exe").write_bytes(b"MZ")
+            (root / "readme.mkv").write_bytes(b"mkv")
+            (root / "other.mkv").write_text("stay")
+            app._delete_listed_files(str(root), ["Show.exe", "readme.mkv"])
+            self.assertFalse((root / "Show.exe").exists())
+            self.assertFalse((root / "readme.mkv").exists())
+            self.assertTrue((root / "other.mkv").is_file())
 
 
 if __name__ == "__main__":

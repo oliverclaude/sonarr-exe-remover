@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remove a Sonarr torrent when Deluge reports it is a single .exe file.
+"""Remove a Sonarr torrent that is a single .exe, or mostly one .exe.
 
 Reads Sonarr's own API key, Deluge password, and ntfy settings from the
 Sonarr data directory. Does not search for a replacement release.
@@ -12,6 +12,7 @@ import fcntl
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import time
 import urllib.error
@@ -25,6 +26,7 @@ LOG = logging.getLogger("sonarr-exe-remover")
 DEFAULT_DATA_DIR = Path.home() / ".config" / "Sonarr"
 QUEUE_PAGE_SIZE = 250
 NTFY_TITLE = "Sonarr - Download Removed"
+EXE_SHARE_PERCENT = 75
 
 
 @dataclass(frozen=True)
@@ -41,18 +43,57 @@ class Settings:
 
 
 def classify_files(files: list[dict] | None) -> str:
-    """Return wait, remove, or keep.
+    """Return wait, remove, remove-share, or keep.
 
     wait: Deluge has not announced a file list yet.
     remove: the torrent is exactly one file and that file name ends in .exe.
-    keep: anything else, including a real episode with no extension.
+    remove-share: one .exe is at least 75% of the total file size.
+    keep: anything else, including a real episode with a small .exe beside it.
     """
     if not files:
         return "wait"
-    if len(files) != 1:
-        return "keep"
-    path = str(files[0].get("path") or "")
-    return "remove" if _is_exe_name(path) else "keep"
+    if len(files) == 1:
+        path = str(files[0].get("path") or "")
+        return "remove" if _is_exe_name(path) else "keep"
+    if qualifying_exe(files) is not None:
+        return "remove-share"
+    return "keep"
+
+
+def _file_size(entry: dict) -> int:
+    try:
+        size = int(entry.get("size") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return size if size > 0 else 0
+
+
+def qualifying_exe(files: list[dict]) -> tuple[str, int, int] | None:
+    """The .exe whose size is at least 75% of the torrent, if there is one.
+
+    Sizes are the full file sizes from Deluge, not the downloaded amount.
+    One file has to cross the line on its own. Exe sizes are not added together.
+    """
+    total = 0
+    exes: list[tuple[int, str]] = []
+    for entry in files:
+        size = _file_size(entry)
+        total += size
+        path = str(entry.get("path") or "")
+        if _is_exe_name(path):
+            exes.append((size, path))
+    if total <= 0:
+        return None
+    exes.sort(reverse=True)
+    for size, path in exes:
+        if size * 100 >= total * EXE_SHARE_PERCENT:
+            return path, size, total
+    return None
+
+
+def format_share(size: int, total: int) -> str:
+    tenths = size * 1000 // total
+    return f"{tenths // 10}.{tenths % 10}%"
 
 
 def _is_exe_name(path: str) -> bool:
@@ -76,8 +117,12 @@ def removal_target(records: list[dict], info_hash: str) -> dict | None:
     return matches[0] if matches else None
 
 
-def ntfy_message(release_name: str) -> str:
-    return f"{release_name}\nSingle .exe file. Deleted and blocklisted."
+def ntfy_message(release_name: str, verdict: str = "remove") -> str:
+    if verdict == "remove-share":
+        reason = "The .exe is at least 75% of the torrent."
+    else:
+        reason = "Single .exe file."
+    return f"{release_name}\n{reason} Deleted and blocklisted."
 
 
 def blocklist_click_url(click_url: str) -> str:
@@ -304,8 +349,8 @@ class Sonarr:
         return json.loads(raw)
 
 
-def send_ntfy(settings: Settings, release_name: str) -> None:
-    message = ntfy_message(release_name)
+def send_ntfy(settings: Settings, release_name: str, verdict: str) -> None:
+    message = ntfy_message(release_name, verdict)
     for topic in settings.ntfy_topics:
         query = {
             "title": NTFY_TITLE,
@@ -330,13 +375,27 @@ def _other_series_rows(records: list[dict], target: dict) -> list[dict]:
     ]
 
 
-def describe_target(name: str, info_hash: str, target: dict, others: list[dict]) -> str:
-    lines = [
-        f"single exe: {name}",
-        f"hash: {info_hash}",
-        f"queue id: {target.get('id')} title: {target.get('title')}",
-        "action: remove from Deluge with data, blocklist this download, do not search",
-    ]
+def describe_target(
+    name: str,
+    info_hash: str,
+    target: dict,
+    others: list[dict],
+    verdict: str = "remove",
+    share_line: str = "",
+) -> str:
+    if verdict == "remove-share":
+        lines = [f"exe share: {name}"]
+        if share_line:
+            lines.append(share_line)
+    else:
+        lines = [f"single exe: {name}"]
+    lines.extend(
+        [
+            f"hash: {info_hash}",
+            f"queue id: {target.get('id')} title: {target.get('title')}",
+            "action: remove from Deluge with data, blocklist this download, do not search",
+        ]
+    )
     if others:
         lines.append("left alone (same series, different download):")
         for row in others:
@@ -364,6 +423,9 @@ def handle_torrent(
     info_hash: str,
     save_path: str,
     file_path: str,
+    file_paths: list[str],
+    verdict: str,
+    share_line: str,
     dry_run: bool,
 ) -> str:
     records = sonarr.queue()
@@ -376,7 +438,14 @@ def handle_torrent(
             deluge.pause(torrent_id)
         return f"waiting for Sonarr queue: {name} hash {info_hash}"
 
-    summary = describe_target(name, info_hash, target, _other_series_rows(records, target))
+    summary = describe_target(
+        name,
+        info_hash,
+        target,
+        _other_series_rows(records, target),
+        verdict,
+        share_line,
+    )
     if dry_run:
         return "dry-run\n" + summary
 
@@ -402,13 +471,31 @@ def handle_torrent(
     if deluge.has_torrent(torrent_id):
         raise RuntimeError(f"Deluge still has {name} after removal")
 
-    for candidate in _leftover_candidates(save_path, file_path, str(target.get("outputPath") or "")):
-        if candidate.is_file():
-            LOG.info("deleting leftover file %s", candidate)
-            _delete_leftover_exe(candidate)
+    if verdict == "remove-share":
+        _delete_share_leftovers(save_path, file_paths)
+    else:
+        for candidate in _leftover_candidates(save_path, file_path, str(target.get("outputPath") or "")):
+            if candidate.is_file():
+                LOG.info("deleting leftover file %s", candidate)
+                _delete_leftover_exe(candidate)
 
-    send_ntfy(settings, name)
+    send_ntfy(settings, name, verdict)
     return "removed\n" + summary
+
+
+def _delete_share_leftovers(save_path: str, file_paths: list[str]) -> None:
+    """Delete the torrent's own folder after Deluge is already gone.
+
+    Files that sit directly in the shared download directory are removed one
+    by one. The shared directory itself is never removed.
+    """
+    folder = torrent_folder(save_path, file_paths)
+    if folder is not None:
+        if folder.exists():
+            LOG.info("deleting leftover torrent folder %s", folder)
+            _delete_torrent_folder(folder, save_path)
+        return
+    _delete_listed_files(save_path, file_paths)
 
 
 def _leftover_candidates(save_path: str, file_path: str, output_path: str) -> list[Path]:
@@ -419,6 +506,64 @@ def _leftover_candidates(save_path: str, file_path: str, output_path: str) -> li
     if relative is not None and relative not in found:
         found.append(relative)
     return found
+
+
+def torrent_folder(save_path: str, file_paths: list[str]) -> Path | None:
+    """The single directory under save_path that holds every file, if there is one."""
+    if not save_path or not file_paths:
+        return None
+    root = Path(save_path).resolve()
+    top_names: list[str] = []
+    for file_path in file_paths:
+        candidate = _leftover_path(save_path, file_path)
+        if candidate is None:
+            return None
+        try:
+            relative = candidate.resolve().relative_to(root)
+        except (OSError, ValueError):
+            return None
+        if len(relative.parts) < 2:
+            return None
+        top_names.append(relative.parts[0])
+    if len(set(top_names)) != 1:
+        return None
+    folder = root / top_names[0]
+    if folder.parent != root:
+        return None
+    return folder
+
+
+def _delete_torrent_folder(folder: Path, save_path: str) -> None:
+    root = Path(save_path).resolve()
+    if not folder.exists():
+        return
+    if folder.is_symlink() or not folder.is_dir():
+        raise RuntimeError(f"Refusing to delete leftover that is not a real directory: {folder}")
+    target = folder.resolve()
+    if target == root or target.parent != root:
+        raise RuntimeError(f"Refusing to delete leftover outside the torrent folder: {folder}")
+    for path in folder.rglob("*"):
+        if path.is_symlink():
+            raise RuntimeError(f"Refusing to delete torrent folder that contains a symlink: {path}")
+        resolved = path.resolve()
+        if resolved != target and root not in resolved.parents:
+            raise RuntimeError(f"Refusing to delete path outside the torrent folder: {path}")
+    shutil.rmtree(target)
+
+
+def _delete_listed_files(save_path: str, file_paths: list[str]) -> None:
+    root = Path(save_path).resolve()
+    for file_path in file_paths:
+        candidate = _leftover_path(save_path, file_path)
+        if candidate is None or not candidate.exists():
+            continue
+        if candidate.is_symlink() or not candidate.is_file():
+            raise RuntimeError(f"Refusing to delete leftover that is not a real file: {candidate}")
+        resolved = candidate.resolve()
+        if root not in resolved.parents:
+            raise RuntimeError(f"Refusing to delete leftover outside the download directory: {candidate}")
+        LOG.info("deleting leftover file %s", resolved)
+        resolved.unlink()
 
 
 def _leftover_path(save_path: str, file_path: str) -> Path | None:
@@ -470,7 +615,17 @@ def run_once(
             kept += 1
             continue
         acted += 1
-        file_path = str(files[0].get("path") or "")
+        share_line = ""
+        if verdict == "remove-share":
+            chosen = qualifying_exe(files)
+            file_path = chosen[0] if chosen is not None else ""
+            if chosen is not None:
+                share_line = (
+                    f"exe is {format_share(chosen[1], chosen[2])} of the torrent ({chosen[0]})"
+                )
+        else:
+            file_path = str(files[0].get("path") or "")
+        file_paths = [str(entry.get("path") or "") for entry in files]
         try:
             report = handle_torrent(
                 settings=settings,
@@ -481,6 +636,9 @@ def run_once(
                 info_hash=info_hash,
                 save_path=str(info.get("save_path") or ""),
                 file_path=file_path,
+                file_paths=file_paths,
+                verdict=verdict,
+                share_line=share_line,
                 dry_run=dry_run,
             )
         except Exception:
@@ -491,7 +649,7 @@ def run_once(
     summary = (len(torrents), kept, waiting, acted, failures)
     if not last_summary or last_summary[0] != summary:
         LOG.info(
-            "pass complete: %s torrents, %s keep, %s waiting for files, %s single exe, %s failures",
+            "pass complete: %s torrents, %s keep, %s waiting for files, %s exe removals, %s failures",
             *summary,
         )
         if last_summary:
@@ -517,7 +675,9 @@ def take_lock() -> object:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Remove single-exe torrents grabbed by Sonarr.")
+    parser = argparse.ArgumentParser(
+        description="Remove single-exe torrents, and torrents that are at least 75% one .exe."
+    )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument("--interval", type=float, default=5 * 60)
     parser.add_argument("--once", action="store_true")

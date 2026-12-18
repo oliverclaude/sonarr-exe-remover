@@ -1,8 +1,8 @@
 # sonarr-exe-remover
 
-Stops a Sonarr grab when the torrent turns out to be a single `.exe`.
+Stops a Sonarr grab when the torrent is a single `.exe`, or when one `.exe` is at least 75% of the torrent.
 
-The program runs on the Sonarr machine, as the same user Sonarr runs as. Every 5 minutes it looks at the torrents in the Deluge label Sonarr uses. Once Deluge knows the file list, a torrent that is exactly one `.exe` file is paused, removed with its data, and blocklisted in Sonarr. Sonarr is told not to search for a replacement. A real episode is left alone. A single file that does not end in `.exe` is left alone. A torrent that contains more than one file is left alone.
+The program runs on the Sonarr machine, as the same user Sonarr runs as. Every 5 minutes it looks at the torrents in the Deluge label Sonarr uses. Once Deluge knows the file list, a torrent that is exactly one `.exe` file is paused, removed with its data, and blocklisted in Sonarr. The same removal is used when one `.exe` is at least 75% of the total file size. Sonarr is told not to search for a replacement. A real episode is left alone. A single file that does not end in `.exe` is left alone. A torrent whose `.exe` is under 75% is left alone.
 
 The blocklist entry is the queue item whose download id is that torrent, not the newest grab for the series. If the torrent is a single `.exe` but Sonarr's queue does not have it yet, the program pauses it and tries again next time. It does not delete the download until Sonarr can blocklist that exact one.
 
@@ -23,9 +23,9 @@ Sonarr itself is called at `http://127.0.0.1:8989`, so the program has to run on
 1. Take the lock at `~/.config/sonarr-exe-remover/lock`. A second copy exits while the first still holds it.
 2. Load the settings above and log in to Deluge.
 3. List torrents with Sonarr's label. Other labels are ignored.
-4. Classify each file list. An empty list waits. Exactly one name ending in `.exe` is removed (`file.mkv.exe` counts). Everything else is kept.
+4. Classify each file list. An empty list waits. Exactly one name ending in `.exe` is removed (`file.mkv.exe` counts). Otherwise, one `.exe` whose size is at least 75% of the sum of the file sizes is removed. Sizes are the full file sizes, and exe sizes are not added together. Everything else is kept.
 5. Match a removal to the Sonarr queue by torrent hash.
-6. Pause it, remove that queue item with its files, blocklist it, and skip the replacement search. If Deluge still has the torrent, remove it there too, including its data. A leftover file is deleted only when its name ends in `.exe`.
+6. Pause it, remove that queue item with its files, blocklist it, and skip the replacement search. If Deluge still has the torrent, remove it there too, including its data. For a single `.exe`, a leftover file is deleted only when its name ends in `.exe`. For the 75% rule, a leftover folder that belongs only to that torrent is deleted. The shared download directory is not.
 7. Send the ntfy message.
 
 `--dry-run` stops before any pause, delete, blocklist, or notification.
