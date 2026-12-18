@@ -592,7 +592,8 @@ def run_once(
     deluge.login()
     torrents = deluge.torrents(settings.deluge_label)
     failures = 0
-    acted = 0
+    single = 0
+    share = 0
     kept = 0
     waiting = 0
     for torrent_id, info in torrents.items():
@@ -615,9 +616,9 @@ def run_once(
         if verdict == "keep":
             kept += 1
             continue
-        acted += 1
         share_line = ""
         if verdict == "remove-share":
+            share += 1
             chosen = qualifying_exe(files)
             file_path = chosen[0] if chosen is not None else ""
             if chosen is not None:
@@ -625,6 +626,7 @@ def run_once(
                     f"exe is {format_share(chosen[1], chosen[2])} of the torrent ({chosen[0]})"
                 )
         else:
+            single += 1
             file_path = str(files[0].get("path") or "")
         file_paths = [str(entry.get("path") or "") for entry in files]
         try:
@@ -647,10 +649,11 @@ def run_once(
             failures += 1
             continue
         LOG.info("%s", report)
-    summary = (len(torrents), kept, waiting, acted, failures)
+    summary = (len(torrents), kept, waiting, single, share, failures)
     if not last_summary or last_summary[0] != summary:
         LOG.info(
-            "pass complete: %s torrents, %s keep, %s waiting for files, %s exe removals, %s failures",
+            "pass complete: %s torrents, %s keep, %s waiting for files, "
+            "%s single exe, %s exe share, %s failures",
             *summary,
         )
         if last_summary:
