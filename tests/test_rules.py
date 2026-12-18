@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -127,6 +129,17 @@ class QueueMatchTests(unittest.TestCase):
     def test_ignores_rows_without_a_download_id(self) -> None:
         records = [{"id": 1, "seriesId": 7, "title": "pending", "downloadId": None}]
         self.assertIsNone(app.removal_target(records, HASH))
+
+
+class VersionTests(unittest.TestCase):
+    def test_version_flag_prints_the_string_and_exits(self) -> None:
+        self.assertEqual(app.VERSION, "v1.1")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as caught:
+                app.main(["--version"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(output.getvalue().strip(), "v1.1")
 
 
 class MessageTests(unittest.TestCase):

@@ -28,7 +28,7 @@ Sonarr itself is called at `http://127.0.0.1:8989`, so the program has to run on
 6. Pause it, remove that queue item with its files, blocklist it, and skip the replacement search. If Deluge still has the torrent, remove it there too, including its data. For a single `.exe`, a leftover file is deleted only when its name ends in `.exe`. For the 75% rule, a leftover folder that belongs only to that torrent is deleted. The shared download directory is not.
 7. Send the ntfy message.
 
-`--dry-run` stops before any pause, delete, blocklist, or notification.
+`--dry-run` stops before any pause, delete, blocklist, or notification. `--version` prints `v1.1` and exits.
 
 ## Install with crontab
 

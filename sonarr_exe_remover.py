@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 LOG = logging.getLogger("sonarr-exe-remover")
+VERSION = "v1.1"
 DEFAULT_DATA_DIR = Path.home() / ".config" / "Sonarr"
 QUEUE_PAGE_SIZE = 250
 NTFY_TITLE = "Sonarr - Download Removed"
@@ -682,6 +683,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=float, default=5 * 60)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     lock_handle = take_lock()
     logging.basicConfig(
