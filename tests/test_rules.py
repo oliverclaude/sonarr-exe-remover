@@ -155,6 +155,8 @@ class MessageTests(unittest.TestCase):
         self.assertIn("The .exe is at least 75% of the torrent.", share)
         self.assertIn("Deleted and blocklisted", share)
         self.assertNotIn("Single .exe file.", share)
+        imported = app.ntfy_message("Show.exe", "remove-share", imported=True)
+        self.assertIn("Imported episode deleted.", imported)
 
     def test_ntfy_click_opens_the_blocklist(self) -> None:
         self.assertEqual(

@@ -528,8 +528,8 @@ class Sonarr:
         return json.loads(raw)
 
 
-def send_ntfy(settings: Settings, release_name: str, verdict: str) -> None:
-    message = ntfy_message(release_name, verdict)
+def send_ntfy(settings: Settings, release_name: str, verdict: str, imported: bool = False) -> None:
+    message = ntfy_message(release_name, verdict, imported)
     for topic in settings.ntfy_topics:
         query = {
             "title": NTFY_TITLE,
