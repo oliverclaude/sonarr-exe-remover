@@ -433,6 +433,19 @@ class Sonarr:
             page += 1
 
     def history_for_download(self, download_id: str, event_type: int) -> list[dict]:
+        # Sonarr stores the hash in uppercase and matches the filter exactly.
+        # Deluge reports the same hash in lowercase.
+        candidates: list[str] = []
+        for value in (download_id, download_id.upper(), download_id.lower()):
+            if value and value not in candidates:
+                candidates.append(value)
+        for candidate in candidates:
+            records = self._history_pages(candidate, event_type)
+            if records:
+                return records
+        return []
+
+    def _history_pages(self, download_id: str, event_type: int) -> list[dict]:
         records: list[dict] = []
         page = 1
         while page <= 20:
