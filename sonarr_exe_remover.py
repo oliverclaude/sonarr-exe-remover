@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,7 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 LOG = logging.getLogger("sonarr-exe-remover")
-VERSION = "v1.1"
+VERSION = "v1.2"
+HISTORY_GRABBED = 1
+HISTORY_IMPORTED = 3
+RELEASE_TYPE_IDS = {
+    "unknown": 0,
+    "singleepisode": 1,
+    "multiepisode": 2,
+    "seasonpack": 3,
+}
 DEFAULT_DATA_DIR = Path.home() / ".config" / "Sonarr"
 QUEUE_PAGE_SIZE = 250
 NTFY_TITLE = "Sonarr - Download Removed"
@@ -37,6 +46,8 @@ class Settings:
     deluge_url: str
     deluge_password: str
     deluge_label: str
+    deluge_imported_label: str
+    sonarr_db: Path
     ntfy_server: str
     ntfy_topics: tuple[str, ...]
     ntfy_priority: int
@@ -118,12 +129,132 @@ def removal_target(records: list[dict], info_hash: str) -> dict | None:
     return matches[0] if matches else None
 
 
-def ntfy_message(release_name: str, verdict: str = "remove") -> str:
+def ntfy_message(release_name: str, verdict: str = "remove", imported: bool = False) -> str:
     if verdict == "remove-share":
         reason = "The .exe is at least 75% of the torrent."
     else:
         reason = "Single .exe file."
-    return f"{release_name}\n{reason} Deleted and blocklisted."
+    text = f"{release_name}\n{reason} Deleted and blocklisted."
+    if imported:
+        text += " Imported episode deleted."
+    return text
+
+
+def watched_labels(download_label: str, imported_label: str) -> tuple[str, ...]:
+    """The download category and, when Sonarr has one, the post-import category."""
+    labels: list[str] = []
+    for label in (download_label, imported_label):
+        name = label.strip()
+        if name and name not in labels:
+            labels.append(name)
+    return tuple(labels)
+
+
+def imported_episode_files(records: list[dict], download_id: str) -> list[tuple[int, str]]:
+    """Episode files Sonarr imported from this download, and no others."""
+    found: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    for row in records:
+        if row.get("eventType") != "downloadFolderImported":
+            continue
+        if not same_hash(row.get("downloadId"), download_id):
+            continue
+        data = row.get("data") or {}
+        try:
+            file_id = int(data.get("fileId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if file_id <= 0 or file_id in seen:
+            continue
+        seen.add(file_id)
+        found.append((file_id, str(data.get("importedPath") or "")))
+    return found
+
+
+def blocklist_from_grab(records: list[dict], download_id: str, now: datetime) -> dict | None:
+    """Fields for one Blocklist row. Sonarr matches a torrent by its hash."""
+    grabs = [
+        row
+        for row in records
+        if row.get("eventType") == "grabbed" and same_hash(row.get("downloadId"), download_id)
+    ]
+    if not grabs:
+        return None
+    episode_ids: list[int] = []
+    for row in grabs:
+        try:
+            episode_id = int(row.get("episodeId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if episode_id > 0 and episode_id not in episode_ids:
+            episode_ids.append(episode_id)
+    row = grabs[0]
+    data = row.get("data") or {}
+    try:
+        series_id = int(row.get("seriesId") or 0)
+    except (TypeError, ValueError):
+        series_id = 0
+    if series_id <= 0 or not episode_ids:
+        return None
+    size = data.get("size")
+    try:
+        torrent_size = int(size) if size not in (None, "") else None
+    except (TypeError, ValueError):
+        torrent_size = None
+    published = str(data.get("publishedDate") or "").strip()
+    release_type = RELEASE_TYPE_IDS.get(str(data.get("releaseType") or "").strip().lower(), 0)
+    try:
+        indexer_flags = int(data.get("indexerFlags") or 0)
+    except (TypeError, ValueError):
+        indexer_flags = 0
+    info_hash = str(row.get("downloadId") or download_id).strip()
+    return {
+        "series_id": series_id,
+        "episode_ids": json.dumps(episode_ids),
+        "source_title": str(row.get("sourceTitle") or ""),
+        "quality": json.dumps(quality_for_blocklist(row.get("quality") or {}), separators=(",", ":")),
+        "date": sonarr_timestamp(now),
+        "published": sonarr_timestamp(datetime.fromisoformat(published.replace("Z", "+00:00"))) if published else None,
+        "size": torrent_size,
+        "protocol": int(data.get("protocol") or 2),
+        "indexer": str(data.get("indexer") or ""),
+        "message": "sonarr-exe-remover",
+        "info_hash": info_hash,
+        "languages": json.dumps(language_ids(row.get("languages") or [])),
+        "indexer_flags": indexer_flags,
+        "release_type": release_type,
+    }
+
+
+def quality_for_blocklist(quality: dict) -> dict:
+    inner = quality.get("quality")
+    quality_id = int(inner.get("id")) if isinstance(inner, dict) else int(inner)
+    revision = quality.get("revision") or {}
+    return {
+        "quality": quality_id,
+        "revision": {
+            "version": int(revision.get("version") or 1),
+            "real": int(revision.get("real") or 0),
+            "isRepack": bool(revision.get("isRepack") or False),
+        },
+    }
+
+
+def language_ids(languages: list) -> list[int]:
+    ids: list[int] = []
+    for language in languages:
+        if isinstance(language, dict):
+            ids.append(int(language["id"]))
+        else:
+            ids.append(int(language))
+    return ids
+
+
+def sonarr_timestamp(moment: datetime) -> str:
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    return moment.strftime("%Y-%m-%d %H:%M:%S.") + f"{moment.microsecond:06d}0Z"
 
 
 def blocklist_click_url(click_url: str) -> str:
@@ -187,6 +318,7 @@ def load_settings(data_dir: Path) -> Settings:
     host = str(deluge.get("host") or "").strip()
     port = deluge.get("port")
     label = str(deluge.get("tvCategory") or "").strip()
+    imported_label = str(deluge.get("tvImportedCategory") or "").strip()
     if not host or not port or not label:
         raise RuntimeError("Deluge download client is missing a host, port, or category")
     scheme = "https" if deluge.get("useSsl") else "http"
@@ -201,6 +333,8 @@ def load_settings(data_dir: Path) -> Settings:
         deluge_url=deluge_url,
         deluge_password=str(deluge["password"]),
         deluge_label=label,
+        deluge_imported_label=imported_label,
+        sonarr_db=database,
         ntfy_server=server,
         ntfy_topics=topics,
         ntfy_priority=priority,
@@ -297,6 +431,37 @@ class Sonarr:
             if not batch or page * QUEUE_PAGE_SIZE >= total:
                 return records
             page += 1
+
+    def history_for_download(self, download_id: str, event_type: int) -> list[dict]:
+        records: list[dict] = []
+        page = 1
+        while page <= 20:
+            payload = self._request(
+                "GET",
+                "/api/v3/history",
+                {
+                    "page": page,
+                    "pageSize": 50,
+                    "downloadId": download_id,
+                    "eventType": event_type,
+                },
+            )
+            batch = list(payload.get("records") or [])
+            records.extend(batch)
+            total = int(payload.get("totalRecords") or 0)
+            if not batch or page * 50 >= total:
+                return records
+            page += 1
+        return records
+
+    def delete_episode_file(self, file_id: int) -> bool:
+        try:
+            self._request("DELETE", f"/api/v3/episodefile/{file_id}")
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                return False
+            raise
+        return True
 
     def download_was_failed(self, download_id: str) -> bool:
         # The blocklist API does not return the torrent hash. A failed history
@@ -427,10 +592,27 @@ def handle_torrent(
     file_paths: list[str],
     verdict: str,
     share_line: str,
+    label: str,
     dry_run: bool,
 ) -> str:
     records = sonarr.queue()
     target = removal_target(records, info_hash)
+    on_imported_label = bool(settings.deluge_imported_label) and label == settings.deluge_imported_label
+    if target is None and on_imported_label:
+        return _handle_imported_torrent(
+            settings=settings,
+            deluge=deluge,
+            sonarr=sonarr,
+            torrent_id=torrent_id,
+            name=name,
+            info_hash=info_hash,
+            save_path=save_path,
+            file_path=file_path,
+            file_paths=file_paths,
+            verdict=verdict,
+            share_line=share_line,
+            dry_run=dry_run,
+        )
     if target is None:
         if not dry_run:
             # Stop it seeding while Sonarr's queue catches up. Do not delete yet:
@@ -480,8 +662,160 @@ def handle_torrent(
                 LOG.info("deleting leftover file %s", candidate)
                 _delete_leftover_exe(candidate)
 
-    send_ntfy(settings, name, verdict)
+    imported_files: list[tuple[int, str]] = []
+    if on_imported_label:
+        imported_files = imported_episode_files(
+            sonarr.history_for_download(canonical_id, HISTORY_IMPORTED),
+            canonical_id,
+        )
+        for file_id, imported_path in imported_files:
+            LOG.info("deleting imported episode %s", imported_path or file_id)
+            sonarr.delete_episode_file(file_id)
+
+    send_ntfy(settings, name, verdict, imported=bool(imported_files))
     return "removed\n" + summary
+
+
+def _handle_imported_torrent(
+    *,
+    settings: Settings,
+    deluge: Deluge,
+    sonarr: Sonarr,
+    torrent_id: str,
+    name: str,
+    info_hash: str,
+    save_path: str,
+    file_path: str,
+    file_paths: list[str],
+    verdict: str,
+    share_line: str,
+    dry_run: bool,
+) -> str:
+    """A match already moved to Sonarr's post-import label.
+
+    The queue item is gone. Marking that history row failed would start a
+    search, so the blocklist row is written directly and no search is started.
+    """
+    grabs = sonarr.history_for_download(info_hash, HISTORY_GRABBED)
+    imported = imported_episode_files(sonarr.history_for_download(info_hash, HISTORY_IMPORTED), info_hash)
+    row = blocklist_from_grab(grabs, info_hash, datetime.now(timezone.utc))
+    summary = describe_imported(name, info_hash, verdict, share_line, imported)
+    if row is None:
+        raise RuntimeError(f"No Sonarr grab history for {name}; left the imported episode in place")
+    if dry_run:
+        return "dry-run\n" + summary
+
+    LOG.info("blocklisting %s without a new search", name)
+    add_blocklist_row(settings.sonarr_db, row)
+    if not blocklist_has_hash(settings.sonarr_db, row["series_id"], row["info_hash"]):
+        raise RuntimeError(f"Sonarr blocklist does not contain {name}")
+
+    for file_id, imported_path in imported:
+        LOG.info("deleting imported episode %s", imported_path or file_id)
+        sonarr.delete_episode_file(file_id)
+
+    if deluge.has_torrent(torrent_id):
+        LOG.info("removing %s from Deluge with data", name)
+        deluge.remove(torrent_id)
+    if deluge.has_torrent(torrent_id):
+        raise RuntimeError(f"Deluge still has {name} after removal")
+
+    if verdict == "remove-share":
+        _delete_share_leftovers(save_path, file_paths)
+    else:
+        for candidate in _leftover_candidates(save_path, file_path, ""):
+            if candidate.is_file():
+                LOG.info("deleting leftover file %s", candidate)
+                _delete_leftover_exe(candidate)
+
+    send_ntfy(settings, name, verdict, imported=bool(imported))
+    return "removed\n" + summary
+
+
+def describe_imported(
+    name: str,
+    info_hash: str,
+    verdict: str,
+    share_line: str,
+    imported: list[tuple[int, str]],
+) -> str:
+    if verdict == "remove-share":
+        lines = [f"exe share: {name}"]
+        if share_line:
+            lines.append(share_line)
+    else:
+        lines = [f"single exe: {name}"]
+    lines.extend(
+        [
+            f"hash: {info_hash}",
+            "label: post-import",
+            "action: blocklist this download without a search, remove from Deluge with data, delete the imported episode",
+        ]
+    )
+    if imported:
+        lines.append("imported episode:")
+        for file_id, path in imported:
+            lines.append(f"  file {file_id}: {path}")
+    else:
+        lines.append("no imported episode file in Sonarr history")
+    return "\n".join(lines)
+
+
+def add_blocklist_row(database: Path, row: dict) -> None:
+    connection = sqlite3.connect(database, timeout=30)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            """
+            select Id from Blocklist
+            where SeriesId = ? and TorrentInfoHash = ? collate nocase
+            """,
+            (row["series_id"], row["info_hash"]),
+        ).fetchone()
+        if existing is None:
+            connection.execute(
+                """
+                insert into Blocklist (
+                    SeriesId, EpisodeIds, SourceTitle, Quality, Date, PublishedDate,
+                    Size, Protocol, Indexer, Message, TorrentInfoHash, Languages,
+                    IndexerFlags, ReleaseType
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["series_id"],
+                    row["episode_ids"],
+                    row["source_title"],
+                    row["quality"],
+                    row["date"],
+                    row["published"],
+                    row["size"],
+                    row["protocol"],
+                    row["indexer"],
+                    row["message"],
+                    row["info_hash"],
+                    row["languages"],
+                    row["indexer_flags"],
+                    row["release_type"],
+                ),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def blocklist_has_hash(database: Path, series_id: int, info_hash: str) -> bool:
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=10)
+    try:
+        found = connection.execute(
+            """
+            select Id from Blocklist
+            where SeriesId = ? and TorrentInfoHash = ? collate nocase
+            """,
+            (series_id, info_hash),
+        ).fetchone()
+    finally:
+        connection.close()
+    return found is not None
 
 
 def _delete_share_leftovers(save_path: str, file_paths: list[str]) -> None:
@@ -590,7 +924,10 @@ def run_once(
     last_summary: list,
 ) -> int:
     deluge.login()
-    torrents = deluge.torrents(settings.deluge_label)
+    torrents: dict[str, dict] = {}
+    for label in watched_labels(settings.deluge_label, settings.deluge_imported_label):
+        for torrent_id, info in deluge.torrents(label).items():
+            torrents[str(torrent_id)] = info
     failures = 0
     single = 0
     share = 0
@@ -642,6 +979,7 @@ def run_once(
                 file_paths=file_paths,
                 verdict=verdict,
                 share_line=share_line,
+                label=str(info.get("label") or ""),
                 dry_run=dry_run,
             )
         except Exception:

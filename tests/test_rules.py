@@ -1,8 +1,10 @@
 import contextlib
 import io
+import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -133,13 +135,13 @@ class QueueMatchTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_flag_prints_the_string_and_exits(self) -> None:
-        self.assertEqual(app.VERSION, "v1.1")
+        self.assertEqual(app.VERSION, "v1.2")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             with self.assertRaises(SystemExit) as caught:
                 app.main(["--version"])
         self.assertEqual(caught.exception.code, 0)
-        self.assertEqual(output.getvalue().strip(), "v1.1")
+        self.assertEqual(output.getvalue().strip(), "v1.2")
 
 
 class MessageTests(unittest.TestCase):
@@ -172,6 +174,121 @@ class MessageTests(unittest.TestCase):
             "https://sonarr.example/activity/blocklist",
         )
         self.assertEqual(app.blocklist_click_url("  "), "")
+
+
+class LabelTests(unittest.TestCase):
+    def test_watches_the_download_and_post_import_categories(self) -> None:
+        self.assertEqual(app.watched_labels("sonarr", "sonarr-done"), ("sonarr", "sonarr-done"))
+        self.assertEqual(app.watched_labels("sonarr", ""), ("sonarr",))
+        self.assertEqual(app.watched_labels("sonarr", "sonarr"), ("sonarr",))
+
+    def test_imported_files_are_only_this_download(self) -> None:
+        records = [
+            {
+                "eventType": "downloadFolderImported",
+                "downloadId": HASH,
+                "data": {"fileId": "99723", "importedPath": "/export/Series/Show/episode.mkv"},
+            },
+            {
+                "eventType": "downloadFolderImported",
+                "downloadId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "data": {"fileId": "1", "importedPath": "/export/Series/Show/other.mkv"},
+            },
+            {
+                "eventType": "grabbed",
+                "downloadId": HASH,
+                "data": {"fileId": "2", "importedPath": "/export/Series/Show/nope.mkv"},
+            },
+        ]
+        self.assertEqual(
+            app.imported_episode_files(records, HASH),
+            [(99723, "/export/Series/Show/episode.mkv")],
+        )
+
+    def test_blocklist_row_uses_sonarr_database_shape(self) -> None:
+        records = [
+            {
+                "eventType": "grabbed",
+                "downloadId": HASH,
+                "seriesId": 95,
+                "episodeId": 47391,
+                "sourceTitle": "Show.S01E01",
+                "quality": {
+                    "quality": {"id": 5, "name": "WEBDL-720p"},
+                    "revision": {"version": 1, "real": 0, "isRepack": False},
+                },
+                "languages": [{"id": 1, "name": "English"}],
+                "data": {
+                    "indexer": "Example",
+                    "size": "120",
+                    "publishedDate": "2026-12-18T12:48:10Z",
+                    "protocol": "2",
+                    "indexerFlags": "0",
+                    "releaseType": "SingleEpisode",
+                },
+            }
+        ]
+        row = app.blocklist_from_grab(records, HASH, datetime(2026, 12, 19, tzinfo=timezone.utc))
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["series_id"], 95)
+        self.assertEqual(row["episode_ids"], "[47391]")
+        self.assertEqual(row["quality"], '{"quality":5,"revision":{"version":1,"real":0,"isRepack":false}}')
+        self.assertEqual(row["languages"], "[1]")
+        self.assertEqual(row["protocol"], 2)
+        self.assertEqual(row["release_type"], 1)
+        self.assertEqual(row["info_hash"], HASH)
+
+    def test_blocklist_insert_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "sonarr.db"
+            connection = sqlite3.connect(database)
+            connection.execute(
+                """
+                create table Blocklist (
+                    Id integer primary key autoincrement,
+                    SeriesId integer not null,
+                    EpisodeIds text not null,
+                    SourceTitle text not null,
+                    Quality text not null,
+                    Date datetime not null,
+                    PublishedDate datetime,
+                    Size integer,
+                    Protocol integer,
+                    Indexer text,
+                    Message text,
+                    TorrentInfoHash text,
+                    Languages text not null,
+                    IndexerFlags integer not null default 0,
+                    ReleaseType integer not null default 0
+                )
+                """
+            )
+            connection.commit()
+            connection.close()
+            row = {
+                "series_id": 95,
+                "episode_ids": "[47391]",
+                "source_title": "Show.S01E01",
+                "quality": '{"quality":5,"revision":{"version":1,"real":0,"isRepack":false}}',
+                "date": "2026-12-19 00:00:00.0000000Z",
+                "published": "2026-12-18 12:48:10.0000000Z",
+                "size": 120,
+                "protocol": 2,
+                "indexer": "Example",
+                "message": "sonarr-exe-remover",
+                "info_hash": HASH,
+                "languages": "[1]",
+                "indexer_flags": 0,
+                "release_type": 1,
+            }
+            app.add_blocklist_row(database, row)
+            app.add_blocklist_row(database, row)
+            self.assertTrue(app.blocklist_has_hash(database, 95, HASH.lower()))
+            connection = sqlite3.connect(database)
+            count = connection.execute("select count(*) from Blocklist").fetchone()[0]
+            connection.close()
+            self.assertEqual(count, 1)
 
 
 class TorrentFolderTests(unittest.TestCase):
